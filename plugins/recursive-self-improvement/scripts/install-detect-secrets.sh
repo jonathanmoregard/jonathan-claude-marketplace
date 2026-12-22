@@ -3,7 +3,6 @@ set -euo pipefail
 
 echo "=== Installing detect-secrets ==="
 
-# Check if detect-secrets is installed
 if ! command -v detect-secrets &> /dev/null; then
   echo "Installing detect-secrets..."
   pip install detect-secrets || pip3 install detect-secrets
@@ -12,18 +11,14 @@ else
   echo "detect-secrets already installed."
 fi
 
-# Set up global git hooks directory
 GLOBAL_HOOKS_DIR="$HOME/.git-hooks"
 mkdir -p "$GLOBAL_HOOKS_DIR"
 
-# Write the pre-commit hook
 PRE_COMMIT="$GLOBAL_HOOKS_DIR/pre-commit"
 
-# If pre-commit hook already exists, check if it already has detect-secrets
 if [ -f "$PRE_COMMIT" ] && grep -q "detect-secrets" "$PRE_COMMIT"; then
   echo "detect-secrets pre-commit hook already installed."
 else
-  # Append to existing hook or create new one
   if [ -f "$PRE_COMMIT" ]; then
     echo "" >> "$PRE_COMMIT"
     echo "# detect-secrets pre-commit check (added by recursive-self-improvement plugin)" >> "$PRE_COMMIT"
@@ -72,11 +67,9 @@ HOOK_BODY
   echo "Pre-commit hook written to $PRE_COMMIT"
 fi
 
-# Configure git to use global hooks directory
 git config --global core.hooksPath "$GLOBAL_HOOKS_DIR"
 echo "Git configured to use global hooks at $GLOBAL_HOOKS_DIR"
 
-# Create initial baseline for ~/.claude if it's a git repo
 if [ -d "$HOME/.claude/.git" ]; then
   cd "$HOME/.claude"
   if [ ! -f .secrets.baseline ]; then

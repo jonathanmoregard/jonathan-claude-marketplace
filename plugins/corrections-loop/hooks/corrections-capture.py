@@ -1,25 +1,10 @@
 #!/usr/bin/env python3
-"""UserPromptSubmit hook — capture correction-shaped user messages to JSONL.
+"""UserPromptSubmit hook: append correction-shaped prompts as JSON lines to
+~/.claude/observations/corrections.jsonl, for the RSI nightly reviewer.
 
-When the user's prompt looks like a correction ("no, not that", "stop doing
-X", "wrong file", ...), append one JSON line to
-~/.claude/observations/corrections.jsonl. The RSI nightly reviewer consumes
-the file as a triage signal (see README, "Consuming from RSI").
-
-Hard constraints:
-- Deterministic regex classification only. NO LLM anywhere in this hook —
-  anything correction-shaped that doesn't map to a specific bucket is
-  recorded as "unknown" and triaged later by the nightly reviewer.
-- Never blocks the session: every failure path exits 0, typical runtime
-  well under 50ms (regexes compiled at import, one stdin read, one write).
-- Silent: prints nothing on stdout, ever. UserPromptSubmit stdout is
-  injected into the session's context; capture must be invisible.
-- Stdlib python3 only.
-- Capture file 0600, dir 0700 (created if missing), O_APPEND single write.
-
-Stdin schema (same contract as other UserPromptSubmit hooks, e.g.
-~/.claude/hooks/prompt-log.py): {"prompt": str, "session_id": str,
-"cwd": str, "hook_event_name": "UserPromptSubmit", ...}
+Regex classification only, no LLM: anything without a specific bucket is
+recorded as "unknown". Stdlib only. Every failure exits 0, and nothing is
+printed, because UserPromptSubmit stdout is injected into the session's context.
 """
 import json
 import os
@@ -30,12 +15,8 @@ from pathlib import Path
 
 EXCERPT_MAX_CHARS = 200
 
-# Secret-shape redaction, ported from ~/.claude/hooks/prompt-log.py so both
-# capture surfaces share one posture. Correction messages routinely quote
-# the offending paste ("no, not that key, I said use sk-ant-...") — the
-# excerpt must never persist the token. Order matters: structured (PEM,
-# JWT) first, named vendors, semi-structured, high-entropy fallback LAST
-# (skipped for cwd so long path segments survive).
+# Same patterns as ~/.claude/hooks/prompt-log.py: corrections often quote the
+# offending paste. Order matters: most specific shapes first.
 SECRET_PATTERNS = (
     (re.compile(r"-----BEGIN (?:[A-Z0-9 ]*)PRIVATE KEY-----[\s\S]+?-----END (?:[A-Z0-9 ]*)PRIVATE KEY-----"), "<REDACTED:pem>"),
     (re.compile(r"eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"), "<REDACTED:jwt>"),
@@ -68,7 +49,7 @@ SECRET_PATTERNS = (
         r")['\"]?\s*[:=]\s*(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s]+)"
     ), "<REDACTED:kv-secret>"),
     (re.compile(r"\b[a-z][a-z0-9+.\-]*://[^\s/@:]+:[^\s/@]+@[^\s]+"), "<REDACTED:url-userinfo>"),
-    # High-entropy fallback — MUST stay last; skipped for cwd.
+    # Must stay last: _redact_cwd drops the final pattern.
     (re.compile(r"\b[A-Za-z0-9+=_]{40,}\b"), "<REDACTED:high-entropy-blob>"),
 )
 
@@ -78,15 +59,9 @@ def redact(text):
         text = pat.sub(marker, text)
     return text
 
-# Deterministic mapping table. First match wins, top to bottom — order is
-# the contract: more specific patterns MUST precede broader ones that would
-# shadow them (told_you_never before i_said_told). Buckets:
-#   skill_misuse   — picked the wrong artifact/approach/tool
-#   memory_update  — Claude lost context it already had or was given
-#   behavioral     — in-session behavior the user wants changed
-#   rule           — user restating a standing rule that was violated
-#   preference     — soft style/workflow preference
-#   unknown        — correction-shaped, no specific bucket; reviewer triages
+# First match wins: specific patterns precede broader ones that would shadow
+# them. skill_misuse = wrong artifact, approach or tool; memory_update = lost
+# context it already had or was given.
 PATTERNS = (
     ("told_you_never", re.compile(r"\bi\s+told\s+you\s+never\b", re.IGNORECASE), "rule"),
     ("not_supposed_to", re.compile(r"\byou'?re\s+not\s+supposed\s+to\b", re.IGNORECASE), "rule"),
@@ -101,10 +76,7 @@ PATTERNS = (
     ("not_what_i_asked", re.compile(r"\bnot\s+what\s+i\s+(?:asked|meant|wanted)\b", re.IGNORECASE), "unknown"),
 )
 
-# Control-char handling for excerpts: \t \n \r \v \f become a single space
-# (keeps word boundaries readable), every other C0 control char and DEL is
-# removed outright. Stripping runs BEFORE truncation so control chars never
-# consume excerpt budget.
+# \t \n \r \v \f become a space; other C0 controls and DEL are removed.
 _CTRL_TABLE = {i: " " for i in (9, 10, 11, 12, 13)}
 _CTRL_TABLE.update({i: None for i in range(32) if i not in (9, 10, 11, 12, 13)})
 _CTRL_TABLE[127] = None
@@ -119,12 +91,7 @@ def classify(prompt):
 
 
 def make_excerpt(text):
-    """Redact secret shapes, strip control chars, then truncate.
-
-    Redaction runs on the FULL text before truncation — truncating first
-    could cut a token's tail (or a PEM END marker) and defeat the regex,
-    leaking the head of a secret (same ordering rule as prompt-log.py).
-    """
+    """Redact before truncating, or a cut secret's head would no longer match."""
     return redact(text).translate(_CTRL_TABLE)[:EXCERPT_MAX_CHARS]
 
 
@@ -135,13 +102,12 @@ def _redact_cwd(text):
 
 
 def default_out_path():
-    # Computed at call time (not import) so HOME is honored wherever set.
+    # Resolved at call time, not import, so a changed HOME takes effect.
     return Path.home() / ".claude" / "observations" / "corrections.jsonl"
 
 
 def write_entry(entry, path):
-    """Append one JSONL line: dir 0700 if missing, file 0600, single
-    O_APPEND write (atomic for lines this size on POSIX)."""
+    """Append one line in a single O_APPEND write (atomic on POSIX at this size)."""
     line = json.dumps(entry, ensure_ascii=False) + "\n"
     prev_umask = os.umask(0o077)
     try:
@@ -151,8 +117,7 @@ def write_entry(entry, path):
             os.write(fd, line.encode("utf-8"))
         finally:
             os.close(fd)
-        # Clamp a pre-existing loose file (0o600 in os.open only applies at
-        # creation time).
+        # os.open's mode applies only at creation; tighten a pre-existing file.
         try:
             os.chmod(path, 0o600)
         except OSError:
@@ -176,8 +141,7 @@ def main():
         entry = {
             "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "session_id": str(payload.get("session_id") or ""),
-            # cwd skips the high-entropy fallback (last pattern) so long
-            # path segments survive; vendor/kv/url patterns still apply.
+            # Without the high-entropy pattern, so long path segments survive.
             "cwd": _redact_cwd(str(payload.get("cwd") or "")),
             "bucket": bucket,
             "pattern_id": pattern_id,
@@ -185,7 +149,6 @@ def main():
         }
         write_entry(entry, default_out_path())
     except Exception:
-        # Capture must never break the user's session. Swallow everything.
         pass
 
 

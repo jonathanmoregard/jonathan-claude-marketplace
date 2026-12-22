@@ -1,40 +1,22 @@
 #!/usr/bin/env python3
-"""Central intake gate for the proposals spine.
+"""Intake gate for the proposals spine.
 
-Every unattended agent on this machine (RSI daily reviewer, permission-ledger
-evaluator, router, clv2, ...) drops proposal files into subdirs of one spine
-(default ~/.claude/proposals). Empirically (2026-08-01), proposers score their
-own homework badly: the 03:00 RSI run produced two proposals that duplicated
-code ALREADY SHIPPED — a model fallback merged in research-agent PR #19 and a
-scanner auto-updater that had existed for weeks. Root cause: no grep-before-
-verdict and no scorer separate from the proposer.
+Proposers judge their own work badly, so a separate headless `claude` with
+read-only tools scores each batch and returns grep-cited verdicts as strict
+JSON. This script, stdlib only because install.sh copies it alone, does every
+write and only annotates: a `gate:` block in the frontmatter and a gate-log
+line. It never rejects, deletes or changes `status:`.
 
-This gate is that separate scorer's harness (Distyl separate-scorer
-discipline). Trusted-script division of labor:
-
-  * this script (trusted, stdlib-only) does ALL filesystem writes;
-  * one headless `claude` scorer per batch gets READ-ONLY tools
-    (Read Grep Glob) and must return grep-cited verdicts as strict JSON.
-
-The gate only ANNOTATES: it writes a `gate:` block into each proposal's
-frontmatter (verdict + evidence + model + date) and appends to a JSONL log.
-It never rejects, never deletes, never flips `status:` — the human decides in
-/review-improvements, now with independent evidence in front of them.
-
-Config lives in <spine>/gate-config.json (path overridable via
-PROPOSAL_GATE_CONFIG or --config); every path and behavior has a default but
-nothing is compiled in — see DEFAULTS.
+Config: <spine>/gate-config.json, or PROPOSAL_GATE_CONFIG / --config; see DEFAULTS.
 
 Exit codes:
   0  gated everything eligible (or nothing was eligible)
-  2  nothing gated: config error (invalid values, or an explicitly given
-     --config/PROPOSAL_GATE_CONFIG path that is missing/unreadable), or
-     every scorer dispatch failed (primary and fallback)
+  2  nothing gated: config error (invalid values, or an explicit config path
+     that is missing or unreadable), or every scorer dispatch failed
   3  scorer output unparseable or invalid and nothing gated
-  4  ungated content present: a failed or partially-answered chunk left
-     proposals for the next run (annotated chunks stay annotated), and/or
-     the spine holds push-blocking files the gate cannot cover (bad-named
-     .md, stray non-.md, nonconforming subdir) — push must not proceed
+  4  ungated content remains (a failed or partly answered chunk, or push-blocking
+     files the gate cannot cover: bad-named .md, stray non-.md, nonconforming
+     subdir); push must not proceed
 """
 import argparse
 import datetime
@@ -50,77 +32,62 @@ import tempfile
 import time
 
 DEFAULT_CONFIG_PATH = "~/.claude/proposals/gate-config.json"
-# Overall wall cap for pr-context collection: one hung `gh` (or many repos)
-# must not starve the actual gating run.
+# Wall cap for pr-context collection, so a hung `gh` cannot starve the gating run.
 PR_CONTEXT_WALL_CAP = 120
-# Whole-run lock. Lives under ~/.claude/logs, NOT in the spine:
-# push-proposals.sh commits the proposals/ subtree wholesale, so a lock file
-# inside it would land in the pushed git history on every run.
+# Not in the spine: push-proposals.sh commits proposals/ wholesale, so a lock
+# file there would be pushed.
 GATE_LOCK_PATH = "~/.claude/logs/gate.lock"
-# How long --run-callback waits for the lock before giving up (the gating run
-# itself never waits: contended means another gate is active, exit 0).
+# Only --run-callback waits; a gating run that finds the lock held exits 0.
 CALLBACK_LOCK_TIMEOUT_SECONDS = 10.0
-# Hard cap on scorer stdout. Enforced by fstat on the stdout tempfile BEFORE
-# any read — capture_output used to buffer the whole pipe in this process
-# first, making the cap decorative (R8).
 SCORER_STDOUT_CAP = 5 * 1024 * 1024
 
 DEFAULTS = {
-    # Root of the proposals spine; every proposal subdir lives directly under it.
     "spine_root": "~/.claude/proposals",
-    # Explicit subdir names to walk. Empty list = auto-discover every subdir
-    # under spine_root (symlinked subdirs like rsi -> legacy path are followed).
+    # Empty: auto-discover every subdir under spine_root (symlinks followed).
     "subdirs": [],
     "excluded_subdirs": [".*", "archived"],
-    # Must stay identical to references/gate-config.default.json (tested):
-    # omitted config keys are documented to fall back to the same values.
+    # Must match references/gate-config.default.json (tested).
     "excluded_files": ["README*", ".*", "on-decision", "on-decision.*"],
     "scorer": {
-        "model": "claude-fable-5",       # strongest tier first ...
-        "fallback_model": "opus",        # ... opus when fable is capped/absent
-        "allowed_tools": "Read Grep Glob",  # read-only: the scorer never writes
+        "model": "claude-fable-5",
+        "fallback_model": "opus",
+        "allowed_tools": "Read Grep Glob",
         "timeout_seconds": 600,
-        # Max proposals per scorer dispatch: a 50-file backlog must never land
-        # on the model as one prompt (budget blowout + all-or-nothing parse).
+        # A large backlog is never one prompt with all-or-nothing parsing.
         "batch_size": 10,
     },
-    # Where the scorer should grep for prior art, beyond the repos referenced
-    # by the proposals themselves.
+    # Where the scorer greps for prior art, besides repos the proposals reference.
     "search_paths": ["~/.claude"],
     "pr_context": {
         # A proposal that mentions ~/Repos/<name> pulls that repo's recently
         # merged PR titles into the scorer's context file.
         "repo_roots": ["~/Repos"],
-        # name -> path additions/overrides for repos living elsewhere.
+        # name -> path, for repos living elsewhere.
         "extra_repos": {},
         "merged_limit": 30,
         "timeout_seconds": 30,
     },
-    # Read by the review-improvements skill, not by this script: after a
-    # decision on a proposal in <subdir>, run `<callback> <path> <decision>`.
+    # subdir -> callback. --run-callback vets it, then runs
+    # `<callback> <path> <decision>` after a decision on a proposal in <subdir>.
     "on_decision": {},
     "gate_log": "~/.claude/proposals/gate-log.jsonl",
 }
 
 VALID_VERDICTS = ("sharp", "duplicate", "rot")
 VALID_DECISIONS = ("implemented", "rejected", "deferred")
-# The read-only-scorer invariant, enforced STRUCTURALLY (R9 item 1): whatever
-# wrote the config, the scorer's tool set must stay a non-empty subset of
-# these — a Write/Edit/Bash-capable "scorer" is a second unattended writer.
+# Whatever wrote the config, the scorer's tools stay a non-empty subset of
+# these: a Write/Edit/Bash-capable scorer would be a second unattended writer.
 SCORER_TOOL_ALLOWLIST = frozenset(("Read", "Grep", "Glob"))
-# Model names land in `claude --model <value>` argv and (JSON-quoted) in gate
-# blocks: allowlist the shape early — no whitespace, no '#', no leading dash
-# that argv parsing could read as a flag (R9 item 3).
+# Model names go into `claude --model` argv and into gate blocks, so the shape is
+# allowlisted; validate_model_name also rejects a leading dash.
 MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,64}$")
 EVIDENCE_MAX = 200
 REPO_REF_RE = re.compile(r"(?:~|/home/[A-Za-z0-9._-]+)/Repos/([A-Za-z0-9._-]+)")
-# Candidate ids are embedded verbatim in the scorer's instruction text, so
-# both path components are allowlisted: no whitespace, no newlines, nothing
-# that could read as instructions to the scorer.
+# Candidate ids are embedded verbatim in the scorer's instructions, so both path
+# components are allowlisted.
 FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}\.md$")
 SUBDIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$")
-# Credential-shaped runs (base64/hex/token-ish) never belong in evidence,
-# frontmatter, or logs.
+# Credential-shaped runs never belong in evidence, frontmatter or logs.
 TOKEN_RUN_RE = re.compile(r"[A-Za-z0-9+/_=-]{32,}")
 # Non-whitespace control characters (whitespace is collapsed separately).
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -129,8 +96,7 @@ SECRETY_WORD_RE = re.compile(r"(?i)(?<!\S)(?:key|token|secret|bearer)\S*")
 
 
 def sanitize_evidence(text):
-    """Scorer evidence is model output: collapse whitespace, strip control
-    characters, redact credential-shaped token runs, cap the length."""
+    """Scorer evidence is untrusted model output."""
     text = re.sub(r"\s+", " ", text)
     text = CONTROL_RE.sub("", text)
     text = TOKEN_RUN_RE.sub("[redacted]", text)
@@ -138,8 +104,8 @@ def sanitize_evidence(text):
 
 
 def redact_stderr(text):
-    """Scorer stderr can echo environment/auth details — drop secret-ish
-    words and token runs before any of it reaches our own log output."""
+    """Scorer stderr can echo environment or auth details: drop secret-ish
+    words and token runs before it reaches the log."""
     text = TOKEN_RUN_RE.sub("[redacted]", text)
     text = SECRETY_WORD_RE.sub("", text)
     return re.sub(r"\s+", " ", text).strip()
@@ -150,20 +116,17 @@ def log(msg):
 
 
 def read_text_strict(path):
-    """Read raw bytes and decode strict UTF-8 — newline='' semantics: no
-    universal-newline translation (a CRLF proposal keeps its \\r\\n bytes) and
-    no errors='replace' mangling. Raises UnicodeDecodeError on non-UTF8
-    content; callers classify such files as nonconforming and NEVER rewrite
-    them (round 7: text-mode reads silently rewrote bytes on annotate)."""
+    """Decode raw bytes as strict UTF-8 with no newline translation, so CRLF
+    survives. Raises UnicodeDecodeError; callers treat such files as
+    nonconforming and never rewrite them."""
     with open(path, "rb") as fh:
         data = fh.read()
     return data.decode("utf-8")
 
 
 def split_lines_keepends(text):
-    """Split on \\n ONLY, keeping the terminator on each line. Unlike
-    str.splitlines this never splits on \\r, \\x0b, \\u2028 etc., so a CRLF
-    file's lines carry their \\r and re-joining round-trips byte-identically."""
+    """Split on \\n only, keeping each terminator. str.splitlines also breaks
+    at a lone \\r, \\x0b, \\u2028 and others."""
     parts = text.split("\n")
     lines = [p + "\n" for p in parts[:-1]]
     if parts[-1]:
@@ -172,21 +135,18 @@ def split_lines_keepends(text):
 
 
 def contained(path, root):
-    """True when `path` realpath-resolves to `root` or below it."""
     rp = os.path.realpath(path)
     rr = os.path.realpath(root)
     return rp == rr or rp.startswith(rr + os.sep)
 
 
 def acquire_gate_lock(timeout=0.0):
-    """Open GATE_LOCK_PATH and take an exclusive flock, retrying non-blocking
-    attempts until `timeout` seconds have passed. Returns the open file object
-    (keep it referenced until process exit) or None when the lock stayed
-    contended. OSError from open/makedirs propagates to the caller."""
+    """Take an exclusive flock on GATE_LOCK_PATH, retrying for up to `timeout`
+    seconds. Returns the open file (keep it referenced until exit), or None if
+    the lock stayed contended. OSError from open/makedirs propagates."""
     lock_path = os.path.expanduser(GATE_LOCK_PATH)
     os.makedirs(os.path.dirname(lock_path), exist_ok=True)
-    # O_CREAT|O_RDWR, not open(path, "w"): never truncate a lock file another
-    # process may be holding, and create with an explicit 0600 mode.
+    # Not open(path, "w"), which would truncate a lock another process holds.
     lock_fh = os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600), "r+")
     deadline = time.monotonic() + timeout
     while True:
@@ -208,7 +168,6 @@ def require_under_home(path, label):
 
 
 def validate_model_name(value, label):
-    """Model names must be argv- and YAML-scalar-safe (see MODEL_RE)."""
     if not isinstance(value, str) or not MODEL_RE.match(value) \
             or value.startswith("-"):
         raise ValueError("%s must match %s and not start with '-', got %r"
@@ -216,23 +175,13 @@ def validate_model_name(value, label):
 
 
 def load_config(path, explicit=False):
-    """Merge the user's config file over DEFAULTS (one level of nesting deep:
-    dict values merge one level; list values replace wholesale).
+    """Merge the user's config over DEFAULTS: dict values merge one level deep,
+    lists replace wholesale.
 
-    A missing config file at the BUILT-IN default path is fine — defaults
-    apply, with one announced log line. A missing/unreadable file at an
-    EXPLICITLY provided path (--config flag or PROPOSAL_GATE_CONFIG env,
-    `explicit=True`) is a hard error: silently gating against DEFAULTS when
-    the caller pointed at a specific file would gate the wrong spine (R9
-    item 2). A present-but-broken file is always an error. Config paths
-    that write or get grepped (spine_root, gate_log, search_paths, and the
-    pr_context repo paths — they set gh's cwd and join the scorer's grep
-    roots) must realpath-resolve under $HOME — this script runs unattended
-    and its config file is only as trusted as whatever last wrote it.
-
-    The scorer sub-config is validated here regardless of source (defaults
-    or user config): read-only tool set, argv-safe model names, positive
-    integer timeout and batch size.
+    A missing file at the built-in default path means defaults; at an explicit
+    path (`explicit=True`) it is an error, as is a broken file anywhere. Paths
+    that are written or grepped must resolve under $HOME: this runs unattended,
+    and the config is only as trusted as whatever last wrote it.
     """
     cfg = json.loads(json.dumps(DEFAULTS))  # deep copy
     if os.path.isfile(path):
@@ -262,7 +211,6 @@ def load_config(path, explicit=False):
     for name, p in pr["extra_repos"].items():
         require_under_home(p, "pr_context.extra_repos[%r]" % name)
     scorer = cfg["scorer"]
-    # R9 item 1: the read-only-scorer invariant is structural, not advisory.
     tools = scorer.get("allowed_tools")
     tokens = tools.split() if isinstance(tools, str) else []
     if not tokens or not set(tokens) <= SCORER_TOOL_ALLOWLIST:
@@ -270,8 +218,7 @@ def load_config(path, explicit=False):
             "scorer.allowed_tools must be a non-empty subset of %r, got %r"
             % (" ".join(sorted(SCORER_TOOL_ALLOWLIST)), tools))
     validate_model_name(scorer.get("model"), "scorer.model")
-    # An unset/empty fallback means "no fallback" (dispatch_scorer skips it);
-    # a non-empty one must be as argv-safe as the primary.
+    # Empty fallback means none; a set one must be as argv-safe as the primary.
     if scorer.get("fallback_model"):
         validate_model_name(scorer["fallback_model"], "scorer.fallback_model")
     ts = scorer.get("timeout_seconds")
@@ -300,23 +247,18 @@ def split_frontmatter(text):
     return None
 
 
-# The ONLY status values that settle a file (a human or producer already
-# decided). `open` counts as settled here because the pre-round-6 gate never
-# scored it (it was "anything but pending") and live spines carry it;
-# `skipped` is written by review-improvements decision records. Everything
-# else fails CLOSED: quoted pending, unknown strings (`wip`), parse oddities
-# are all pending-equivalent and get gated — empirically, `status: "pending"`
-# used to slip past an exact-match test and ship ungated.
+# The only statuses that settle a file. `open` is settled because existing
+# spines carry it on files the gate never scored; review-improvements writes
+# `skipped`. Anything else, quoted "pending" and unknown words included, is
+# gated (fail closed).
 SETTLED_STATUSES = frozenset((
     "rejected", "implemented", "deferred", "info", "open", "archived",
     "skipped"))
 
 
 def normalize_status_value(value):
-    """Normalize a raw frontmatter status value: strip a trailing comment
-    (whitespace + '#'), surrounding whitespace, and one layer of matching
-    quotes. Anything this cannot reduce to a bare word stays as-is and will
-    fail the settled match (fail closed)."""
+    """Strip a trailing ` #` comment, surrounding whitespace and one layer of
+    matching quotes. Anything else stays as-is and fails the settled match."""
     value = re.sub(r"\s#.*$", "", value).strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
         value = value[1:-1].strip()
@@ -324,12 +266,6 @@ def normalize_status_value(value):
 
 
 def has_settled_status(fm):
-    """True ONLY when the frontmatter carries a status field whose value,
-    after normalize_status_value(), exactly matches SETTLED_STATUSES — the
-    file is then out of gate scope. Any other value — `pending`, quoted
-    `"pending"`, `pending  # note`, unknown strings — and a missing status
-    field are pending-equivalent: producers with their own frontmatter
-    shapes (e.g. the permissions evaluator) still get gated."""
     m = re.search(r"(?m)^status:(.*)$", fm)
     if not m:
         return False
@@ -337,13 +273,10 @@ def has_settled_status(fm):
 
 
 def candidate_state(text):
-    """Gate-eligibility of a proposal's text:
-      "no-frontmatter"  no --- frontmatter block at all: eligible; annotate()
-                        prepends a fresh frontmatter carrying the gate block
-      "pending"         frontmatter with a status that does not normalize
-                        into SETTLED_STATUSES, or with no status field
-                        (pending-equivalent, fail closed): eligible
-      "settled"         status normalizes into SETTLED_STATUSES: excluded
+    """Gate eligibility of a proposal's text:
+      "no-frontmatter"  eligible; annotate() prepends a frontmatter for the block
+      "pending"         status not settled, or no status field: eligible
+      "settled"         status in SETTLED_STATUSES: excluded
       "gated"           frontmatter already carries a gate: block
     """
     parsed = split_frontmatter(text)
@@ -372,11 +305,9 @@ def find_gate_block(lines, closing):
 
 
 def unquote_json_scalar(value):
-    """Strip the JSON quoting annotate() applies to model/date scalars.
-    Blocks written by THIS version carry `date: "YYYY-MM-DD"`; reconciliation
-    compares against the unquoted gate-log value. Unquoted values (verdicts,
-    plus any hand-shaped block — which never reconciles anyway) pass
-    through untouched."""
+    """Strip the JSON quoting annotate() puts on model and date scalars, so a
+    block's date compares with the unquoted gate-log value. Unquoted values
+    pass through."""
     if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
         try:
             parsed = json.loads(value)
@@ -401,12 +332,10 @@ def parse_gate_block(lines, start, end):
 
 
 def load_gate_log_index(cfg):
-    """{(file_id, date, verdict)} for every line this script has written to
-    the gate log. A gate: block in a proposal only counts as real if it
-    reconciles against one of these — producers write frontmatter wholesale,
-    so an unreconciled block is spurious and gets re-scored. File ids are
-    always subdir-qualified; a bare-basename entry never reconciles (it
-    would create a cross-subdir acceptance edge)."""
+    """{(file_id, date, verdict)} for every gate-log line. A gate: block counts
+    only if it reconciles against one: producers write frontmatter wholesale,
+    so an unreconciled block is spurious and gets re-scored. Ids are
+    subdir-qualified; a bare basename never reconciles."""
     index = set()
     try:
         with open(cfg["gate_log"], encoding="utf-8") as fh:
@@ -428,9 +357,8 @@ def load_gate_log_index(cfg):
 
 
 def atomic_write(path, text):
-    """Atomic same-directory replace, preserving the file's mode.
-    newline='' end-to-end: `text` was read without newline translation, so
-    it must be written back without any either."""
+    """Atomic same-directory replace, keeping the file's mode. Written with
+    newline='' because `text` was read without newline translation."""
     mode = os.stat(path).st_mode
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".gate-tmp-")
     try:
@@ -460,15 +388,13 @@ def discover_subdirs(cfg):
         if any(fnmatch.fnmatch(name, pat) for pat in cfg["excluded_subdirs"]):
             continue
         if not SUBDIR_RE.match(name):
-            # Subdir names become half of every candidate id embedded in the
-            # scorer instruction text — same allowlist as basenames.
+            # Subdir names are half of every candidate id in the scorer's instructions.
             log("warning: skipping subdir with nonconforming name under %s" % root)
             continue
         full = os.path.join(root, name)
-        if not os.path.isdir(full):  # follows symlinks (rsi is one in production)
+        if not os.path.isdir(full):  # follows symlinks
             continue
-        # Symlinked subdirs are legitimate (rsi resolves inside ~/.claude)
-        # but must stay logically rooted: never follow one out of $HOME.
+        # Symlinked subdirs are allowed but must not resolve outside $HOME.
         if not contained(full, os.path.expanduser("~")):
             log("warning: skipping subdir %s — resolves outside $HOME" % name)
             continue
@@ -478,21 +404,12 @@ def discover_subdirs(cfg):
 
 def collect_candidates(cfg, repair=True):
     """([{id, path, subdir, basename, content}], [exclusion notes]) for every
-    ungated proposal. Ids are always subdir-qualified (`<subdir>/<basename>`)
-    — one scheme everywhere, including the gate log.
+    ungated proposal. Ids are `<subdir>/<basename>` everywhere, gate log included.
 
-    Coverage matches what push-proposals.sh ships: EVERY allowlisted .md in a
-    discovered subdir is a candidate unless it opts out. Files with no
-    frontmatter at all, or frontmatter with no status field (producers with
-    their own formats, e.g. the permissions evaluator), are pending-equivalent
-    and get gated; only a status normalizing into SETTLED_STATUSES or a
-    reconciled gate block excludes a file.
-
-    A file carrying a gate: block is only skipped when that block reconciles
-    against the gate log (qualified id + date + verdict). An unreconciled
-    block is spurious (producers write frontmatter wholesale): it is stripped
-    from the file (when `repair` is true) and the proposal is re-scored this
-    run.
+    Coverage matches what push-proposals.sh ships: every allowlisted .md in a
+    discovered subdir is a candidate unless its status is settled or its gate
+    block reconciles against the gate log. An unreconciled block is stripped
+    (when `repair` is true) and the proposal re-scored.
     """
     log_index = load_gate_log_index(cfg)
     candidates, excluded = [], []
@@ -517,19 +434,15 @@ def collect_candidates(cfg, repair=True):
             if not os.path.isfile(fpath):
                 continue
             if not contained(fpath, dirpath):
-                # R8: annotate() and the strip-repair below rewrite the
-                # candidate's REALPATH, so a per-file symlink escaping the
-                # subdir (rsi/x.md -> ~/.zshrc) would let the gate prepend
-                # frontmatter to an arbitrary file. Never read it;
-                # collect_push_blockers lists it (exit 4). Containment is
-                # against the subdir with ITS OWN symlink followed, so files
-                # inside the production rsi -> legacy subdir stay candidates.
+                # annotate() and the repair rewrite the realpath, so a per-file
+                # symlink escaping the subdir (rsi/x.md -> ~/.zshrc) would let the
+                # gate rewrite any file. collect_push_blockers reports it instead.
+                # The subdir's own symlink is followed for this check.
                 continue
             try:
                 content = read_text_strict(fpath)
             except UnicodeDecodeError:
-                # Non-UTF8: never a candidate, never rewritten —
-                # collect_push_blockers reports it and forces exit 4.
+                # Never rewritten; collect_push_blockers reports it.
                 continue
             except OSError:
                 continue
@@ -539,21 +452,20 @@ def collect_candidates(cfg, repair=True):
                 lines, closing = parsed
                 fm = "".join(lines[1:closing])
                 if has_settled_status(fm):
-                    continue  # human/producer already decided — out of scope
+                    continue
                 block = find_gate_block(lines, closing)
                 if block is not None:
                     verdict, bdate = parse_gate_block(lines, block[0], block[1])
                     if (qid, bdate, verdict) in log_index:
-                        continue  # genuinely gated by a prior run of this script
+                        continue
                     log("warning: %s carries a gate block with no matching "
                         "gate-log line — stripping it and re-scoring" % qid)
                     content = "".join(lines[:block[0]] + lines[block[1]:])
                     if repair:
-                        # Same realpath semantics as annotate(): a symlinked
-                        # proposal stays a symlink; its target gets rewritten.
+                        # Realpath like annotate(): a symlinked proposal stays a symlink.
                         atomic_write(os.path.realpath(fpath), content)
-            # parsed is None → no frontmatter: still a candidate (annotate()
-            # creates the frontmatter) — push-proposals.sh would ship it.
+            # No frontmatter is still a candidate: annotate() creates one, and
+            # push-proposals.sh would ship the file.
             candidates.append({
                 "id": qid,
                 "path": os.path.abspath(fpath),
@@ -565,26 +477,17 @@ def collect_candidates(cfg, repair=True):
 
 
 def blocker_display(root, path):
-    """Path as printed in a push-blocker line: relative to the spine root,
-    control characters (an attacker-shaped filename may embed newlines)
-    replaced, length capped."""
+    """Spine-relative path for a push-blocker line, with control characters
+    replaced (a filename may embed newlines) and the length capped."""
     rel = os.path.relpath(path, root)
     return CONTROL_RE.sub("?", rel)[:200]
 
 
 def collect_push_blockers(cfg):
     """[{path, display, reason}] for every file push-proposals.sh would stage
-    from the spine that the gate cannot cover — each one is a fail-open path
-    (it would ship ungated), so its presence must block the push (exit 4).
-    Covers bad-named .md, stray non-.md, nonconforming subdirs, and (round 7)
-    .md files that do not strict-decode as UTF-8: the gate must never rewrite
-    such bytes, so it can never annotate them either.
-
-    Non-blocking exclusions: files matching excluded_files (dotfiles,
-    README*), subdirs matching excluded_subdirs (archived/, dot-dirs),
-    spine-root gate-config.json and gate-log.jsonl (versioned config /
-    push-excluded forensics), and symlinked subdirs escaping $HOME (git
-    stages the symlink object, not the content behind it)."""
+    from the spine that the gate cannot cover. Each would ship ungated, so any
+    of them blocks the push (exit 4). Non-UTF8 .md files count, since the gate
+    never rewrites them."""
     root = cfg["spine_root"]
     home = os.path.expanduser("~")
     covered = {path for _, path in discover_subdirs(cfg)}
@@ -624,9 +527,7 @@ def collect_push_blockers(cfg):
                 if any(fnmatch.fnmatch(fname, pat) for pat in cfg["excluded_files"]):
                     continue
                 if not contained(fpath, full):
-                    # R8: a per-file symlink whose realpath escapes the
-                    # subdir's own realpath is never read or rewritten —
-                    # candidacy skips it, so it must block the push.
+                    # Candidacy skips a symlink escaping its subdir, so it blocks the push.
                     note(fpath, "symlink escapes its subdir — the gate "
                                 "never follows it")
                 elif os.path.isdir(fpath):
@@ -661,8 +562,8 @@ def report_push_blockers(blockers):
 
 
 def is_git_checkout(path):
-    """gh runs with cwd inside these dirs — only trust real checkouts
-    (a dir containing .git; .git may be a file in worktrees)."""
+    """gh runs with cwd inside these dirs, so only real checkouts count (.git
+    may be a file in worktrees)."""
     return os.path.isdir(path) and os.path.exists(os.path.join(path, ".git"))
 
 
@@ -690,8 +591,8 @@ def infer_repos(candidates, cfg):
 
 def collect_pr_context(repos, cfg):
     """Write recently merged PR titles for each referenced repo to a temp file
-    the scorer can Read. gh being down must never block gating — each failure
-    becomes a 'pr-context unavailable' note instead."""
+    the scorer can Read. A failing gh becomes a 'pr-context unavailable' note
+    and never blocks gating."""
     pr = cfg["pr_context"]
     start = time.monotonic()
     fd, path = tempfile.mkstemp(prefix="proposal-gate-pr-context-", suffix=".md")
@@ -771,12 +672,10 @@ def unlink_quiet(path):
 
 
 def dispatch_scorer(prompt, cfg):
-    """One headless scorer call for the whole batch; fall back once when the
-    primary model is capped or unavailable. The scorer's stdout streams into
-    a 0600 tempfile (R8: capture_output buffered an unbounded pipe in this
-    process before the 5MB cap could look at it). Returns
-    (stdout_tempfile_path, model_used) or (None, None); the caller owns the
-    tempfile. stderr stays captured — it is only ever truncated + redacted."""
+    """One headless scorer call per batch, falling back once when the primary
+    model is capped or unavailable. Stdout streams into a 0600 tempfile so the
+    size cap is checked before anything is read. Returns (stdout_path, model)
+    or (None, None); the caller owns the tempfile."""
     scorer = cfg["scorer"]
     models = [scorer["model"]]
     if scorer.get("fallback_model") and scorer["fallback_model"] != scorer["model"]:
@@ -800,7 +699,7 @@ def dispatch_scorer(prompt, cfg):
         if proc.returncode == 0:
             return out_path, model
         snippet = (proc.stderr or "").strip()
-        if not snippet:  # bounded read: first 300 chars of the stdout file
+        if not snippet:
             with open(out_path, encoding="utf-8", errors="replace") as fh:
                 snippet = fh.read(300).strip()
         unlink_quiet(out_path)
@@ -812,31 +711,29 @@ def dispatch_scorer(prompt, cfg):
 
 
 def preserve_raw_scorer_output(src_path):
-    """Move unusable scorer stdout (the dispatch tempfile) into the logs dir
-    verbatim for diagnosis — 0600, never echoed into our own stdout (cron
-    logs), and never read into memory (it may be the >5MB overflow case)."""
+    """Move unusable scorer stdout into the logs dir, 0600, for diagnosis.
+    Never echoed to stdout (cron logs) and never read into memory, since it may
+    be the oversized case."""
     logs_dir = os.path.expanduser("~/.claude/logs")
     os.makedirs(logs_dir, exist_ok=True)
     ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     path = os.path.join(logs_dir, "gate-scorer-raw-%s.txt" % ts)
     if os.path.exists(path):  # two failures within one second
         path = os.path.join(logs_dir, "gate-scorer-raw-%s-%d.txt" % (ts, os.getpid()))
-    os.chmod(src_path, 0o600)  # mkstemp already 0600; keep it explicit
+    os.chmod(src_path, 0o600)
     try:
         os.replace(src_path, path)
     except OSError:
-        # TMPDIR on another filesystem: chunked copy (copy2 keeps 0600),
-        # then drop the source — still no full read into memory.
+        # Across filesystems: shutil.move copies in chunks (copy2 keeps 0600).
         shutil.move(src_path, path)
     os.chmod(path, 0o600)
     return path
 
 
 def parse_verdicts(stdout, candidates):
-    """Strict parse of the scorer's JSON — the contract is JSON on stdout and
-    nothing else; no salvage of JSON embedded in prose. Returns
-    id -> (verdict, evidence) or None when the output is unusable (caller
-    exits nonzero, gates nothing)."""
+    """Strict parse: the contract is JSON on stdout and nothing else, so JSON
+    inside prose is not salvaged. Returns id -> (verdict, evidence), or None
+    when the output is unusable."""
     if len(stdout) > 5 * 1024 * 1024:
         log("error: scorer output exceeds 5MB — refusing to parse")
         return None
@@ -867,8 +764,7 @@ def parse_verdicts(stdout, candidates):
             log("error: evidence for %s is not a string" % fid)
             return None
         if fid in verdicts:
-            # No silent last-write-wins: conflicting entries mean the scorer
-            # did not follow the contract — reject the whole batch.
+            # No last-write-wins: a duplicate means the scorer broke the contract.
             log("error: duplicate verdict for file id %r — batch rejected" % fid)
             return None
         verdicts[fid] = (verdict, sanitize_evidence(evidence))
@@ -876,16 +772,12 @@ def parse_verdicts(stdout, candidates):
 
 
 def annotate(candidate, verdict, evidence, model, today):
-    """Write the gate: block into the proposal — inserted just before the
-    closing --- when frontmatter exists, or as a freshly created frontmatter
-    block prepended to the file (body bytes untouched) when it does not.
-    Atomic write; preserves file mode. Operates on the proposal's realpath so
-    a symlinked proposal keeps being a symlink and its target gets replaced.
+    """Write the gate: block before the frontmatter's closing ---, or prepend a
+    new frontmatter when there is none. Atomic, keeps the mode, and works on
+    the realpath so a symlinked proposal stays a symlink.
 
-    Byte fidelity (round 7): the file is read strict-UTF-8 with newline=''
-    semantics and written back the same way, so every byte outside the
-    inserted block round-trips identically (CRLF files stay CRLF). The gate
-    block itself ALWAYS uses \\n line endings — documented contract."""
+    Every byte outside the block round-trips (strict UTF-8, newline=''), so
+    CRLF files stay CRLF; the block itself always uses \\n."""
     path = os.path.realpath(candidate["path"])
     try:
         text = read_text_strict(path)
@@ -895,9 +787,8 @@ def annotate(candidate, verdict, evidence, model, today):
     if state not in ("pending", "no-frontmatter"):
         # Changed underneath us since collection — leave it alone.
         return False
-    # Model and date are JSON-quoted like evidence (R9 item 3): verdict is
-    # allowlisted upstream, but model/date must never be able to splice raw
-    # YAML into the frontmatter. parse_gate_block unquotes them again.
+    # Model and date are JSON-quoted so they cannot splice raw YAML into the
+    # frontmatter (verdict is allowlisted). parse_gate_block unquotes them.
     block = (
         "gate:\n"
         "  verdict: %s\n"
@@ -925,14 +816,8 @@ def append_gate_log(cfg, entry):
 def run_callback(cfg, subdir, proposal_path, decision):
     """Validate and run the on_decision callback configured for `subdir`.
 
-    The config map is the single source of truth, but the executing agent
-    never shells out to an arbitrary configured string: the callback must
-    realpath-resolve under ~/.claude, be a regular file (not itself a
-    symlink), be owned by the current uid, carry no group/other write bits,
-    and be executable. The proposal path must realpath-resolve inside the
-    spine subdir the callback was registered for (following the subdir
-    symlink — production rsi resolves outside spine_root's realpath) and
-    under $HOME. Executed as list argv, shell=False.
+    Never runs an arbitrary configured string: the callback file and the
+    proposal path are vetted first, and the callback runs as argv, no shell.
     """
     if decision not in VALID_DECISIONS:
         log("error: invalid decision %r (want %s)"
@@ -946,10 +831,8 @@ def run_callback(cfg, subdir, proposal_path, decision):
         log("no on_decision callback configured for subdir %r — nothing to run"
             % subdir)
         return 0
-    # Same whole-run lock as gating: callbacks may rewrite or move proposal
-    # files, and racing a concurrent gate's check-then-replace would corrupt
-    # them. Bounded blocking (unlike the gating run's single attempt) because
-    # callbacks are human-invoked and a short wait beats a spurious failure.
+    # Same lock as gating, since callbacks may rewrite or move proposals. Waits
+    # briefly, unlike gating, because callbacks are human-invoked.
     try:
         lock_fh = acquire_gate_lock(timeout=CALLBACK_LOCK_TIMEOUT_SECONDS)
     except OSError as exc:
@@ -979,10 +862,9 @@ def run_callback(cfg, subdir, proposal_path, decision):
         if not os.access(callback, os.X_OK):
             problems.append("not executable")
     if not problems:
-        # R9 item 4: the file's own bits are not enough — a group/other-
-        # writable ANCESTOR lets a non-owner swap the callback (or a whole
-        # parent dir) wholesale. Walk the realpath parents up to and
-        # including ~/.claude (containment above guarantees termination).
+        # A group/other-writable ancestor lets a non-owner swap the callback, so
+        # check every realpath parent up to ~/.claude (containment above
+        # guarantees the loop ends).
         d = os.path.dirname(os.path.realpath(callback))
         stop = os.path.realpath(claude_root)
         while True:
@@ -1005,11 +887,9 @@ def run_callback(cfg, subdir, proposal_path, decision):
             % (callback, subdir, "; ".join(problems)))
         return 1
     proposal_path = os.path.realpath(proposal_path)
-    # The callback only ever gets a proposal from the subdir it was
-    # registered for. Containment is checked against the subdir dir with its
-    # symlink followed (NOT against spine_root's realpath) precisely so the
-    # production rsi symlink keeps working; the $HOME check mirrors
-    # discover_subdirs' rule for symlinks escaping home.
+    # Containment is against the subdir with its symlink followed, not against
+    # spine_root's realpath, so the rsi symlink works. The $HOME check matches
+    # discover_subdirs.
     subdir_root = os.path.join(cfg["spine_root"], subdir)
     if not (contained(proposal_path, subdir_root)
             and contained(proposal_path, os.path.expanduser("~"))):
@@ -1035,9 +915,6 @@ def main(argv=None):
                              % "|".join(VALID_DECISIONS))
     args = parser.parse_args(argv)
 
-    # R9 item 2: an explicitly provided config path (--config flag or
-    # PROPOSAL_GATE_CONFIG env) must exist — only the built-in default path
-    # may silently fall back to DEFAULTS (load_config announces it).
     env_config = os.environ.get("PROPOSAL_GATE_CONFIG")
     explicit = args.config is not None or bool(env_config)
     config_path = args.config if args.config else (env_config or DEFAULT_CONFIG_PATH)
@@ -1051,11 +928,8 @@ def main(argv=None):
         return run_callback(cfg, *args.run_callback)
 
     if not args.list:
-        # Single-instance discipline (R9): the gating run strips/annotates
-        # frontmatter (check-then-replace) and appends to the gate log —
-        # two concurrent runs would interleave both. --list never writes
-        # (repair=False below), so it stays lock-free. The lock file lives
-        # under ~/.claude/logs (see GATE_LOCK_PATH), never in the spine.
+        # One instance at a time: gating rewrites frontmatter and appends to the
+        # gate log. --list writes nothing (repair=False) and takes no lock.
         try:
             lock_fh = acquire_gate_lock()  # held until process exit
         except OSError as exc:
@@ -1068,9 +942,6 @@ def main(argv=None):
             return 0
 
     candidates, excluded = collect_candidates(cfg, repair=not args.list)
-    # Round-6 item 2: push-proposals.sh stages the spine subtree wholesale,
-    # so content the gate cannot cover must BLOCK the push (exit 4), not
-    # slip past it with a log line.
     blockers = collect_push_blockers(cfg)
 
     if args.list:
@@ -1100,9 +971,8 @@ def main(argv=None):
     context_path = collect_pr_context(repos, cfg)
     log("pr-context: %s" % context_path)
 
-    # Chunked dispatch: at most scorer.batch_size proposals per scorer call,
-    # sequentially. A failed chunk (dispatch or parse) leaves ONLY that chunk
-    # ungated for the next run; chunks already annotated stay annotated.
+    # A failed chunk leaves only itself ungated for the next run; annotated
+    # chunks stay annotated.
     batch_size = cfg["scorer"]["batch_size"]
     chunks = [candidates[i:i + batch_size]
               for i in range(0, len(candidates), batch_size)]
@@ -1121,8 +991,6 @@ def main(argv=None):
                 dispatch_failures += 1
                 ungated_ids.extend(c["id"] for c in chunk)
                 continue
-            # R8: enforce the cap on the FILE before any read — an
-            # oversized chunk fails without this process ever holding it.
             if os.stat(stdout_path).st_size > SCORER_STDOUT_CAP:
                 parse_failures += 1
                 raw_path = preserve_raw_scorer_output(stdout_path)
@@ -1160,7 +1028,6 @@ def main(argv=None):
                     })
                     log("gated %s: %s" % (c["id"], verdict))
     finally:
-        # The scorer only needs the context file during dispatch (R6).
         try:
             os.unlink(context_path)
         except OSError:

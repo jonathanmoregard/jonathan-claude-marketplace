@@ -2,12 +2,9 @@
 set -euo pipefail
 cd ~/.claude
 
-# Symlink-drift guard (round 7): the gate's conformance scan covers the
-# legacy rsi content ONLY through the proposals/rsi symlink, while
-# SPINE_PATHS below stages recursive-self-improvement/proposals/ directly.
-# If install drift removed, retargeted, or replaced that symlink with a real
-# dir, the gate would scan nothing in legacy while the push still ships it —
-# ungated. Fail closed before the gate even runs.
+# The gate sees legacy rsi content only through the proposals/rsi symlink, while
+# SPINE_PATHS stages recursive-self-improvement/proposals/ directly. If the link
+# is missing, retargeted or a real dir, that content would ship ungated.
 RSI_LINK="proposals/rsi"
 RSI_LEGACY="recursive-self-improvement/proposals"
 if [[ ! -L "$RSI_LINK" || ! -d "$RSI_LEGACY" \
@@ -18,10 +15,8 @@ if [[ ! -L "$RSI_LINK" || ! -d "$RSI_LEGACY" \
   exit 1
 fi
 
-# Intake gate first: every ungated pending proposal gets an independent
-# scorer verdict (sharp|duplicate|rot + cited evidence) annotated into its
-# frontmatter before anything ships for human review. Nonzero gate exit
-# means the batch is in an unknown state — do not push it half-gated.
+# A nonzero gate exit leaves the batch in an unknown state: do not push it
+# half-gated.
 GATE="$HOME/.claude/scripts/proposal-intake-gate.py"
 if [[ ! -f "$GATE" ]]; then
   if [[ "${PROPOSAL_GATE_ALLOW_MISSING:-}" == "1" ]]; then
@@ -48,19 +43,11 @@ else
   fi
 fi
 
-# R9 item 6: everything below assumes ~/.claude is a git checkout — fail
-# with one clear message instead of whatever git add would emit.
 git -C ~/.claude rev-parse --show-toplevel >/dev/null 2>&1 || { echo "error: ~/.claude is not a git checkout — cannot stage or push proposals." >&2; exit 1; }
 
-# The spine: legacy RSI dir (rsi/ in the unified folder symlinks to it) plus
-# the unified proposals folder (gate annotations, gate-config.json, other
-# subdirs). gate-log.jsonl and .gate.lock stay local via the .gitignore that
-# install.sh manages — dir pathspecs skip ignored files silently. Do NOT
-# re-add :(exclude) pathspecs for them: naming an ignored file in a pathspec
-# makes `git add` exit 1 with the ignored-paths advice hint, and set -e then
-# kills the script between stage and commit (observed live 2026-08-02: run
-# staged the spine, committed nothing, pushed nothing, exit looked clean).
-# gate-config.json stays versioned deliberately: it is user config.
+# gate-log.jsonl and .gate.lock stay local through install.sh's .gitignore. No
+# :(exclude) pathspecs for them: naming an ignored file makes `git add` exit 1,
+# and set -e then stops the script between stage and commit.
 SPINE_PATHS=(
   recursive-self-improvement/proposals/
   proposals/

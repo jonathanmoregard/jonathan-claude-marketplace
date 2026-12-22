@@ -1,23 +1,9 @@
 #!/usr/bin/env python3
-"""UserPromptSubmit nudge: surface the pending-proposal count mid-session.
+"""UserPromptSubmit hook: repeat the pending-proposal count mid-session, from
+the same counter as the SessionStart banner (proposal_counts.py).
 
-The SessionStart banner fires once and is easy to scroll past in a long
-session, so proposals accumulate faster than they drain. This hook re-surfaces
-the same number — from the same counter, `proposal_counts.py` — while the
-session is still running.
-
-Debounce: at most once per UTC day, AND additionally whenever the pending count
-has RISEN since the last fire, so a nightly batch of new proposals surfaces the
-same day instead of waiting for tomorrow. A drain lowers the stored baseline
-without firing, so the next rise is measured from where the queue actually is.
-
-State: ~/.local/state/claude/proposals-nudge.json — {"date": "YYYY-MM-DD",
-"count": N}. Machine-written state, deliberately NOT under ~/.claude, which is
-the live config repo.
-
-Never blocks and never errors a prompt: the whole body is wrapped, any failure
-exits 0 silently, and a SIGALRM watchdog caps the run so a stalled filesystem
-cannot hold up a prompt.
+State lives under ~/.local/state, not ~/.claude (the config repo). Every
+failure exits 0, and a SIGALRM watchdog bounds the run.
 """
 import json
 import os
@@ -73,7 +59,7 @@ def should_fire(count, state, today):
 
 
 def compose_context(counts, count):
-    """Factual statement, not an instruction — per the hook-output guidance."""
+    """States a fact rather than giving an instruction."""
     import proposal_counts
 
     line = proposal_counts.format_counts_line(counts)
@@ -128,7 +114,6 @@ def main():
     try:
         run()
     except BaseException:
-        # A nudge must never block or error a prompt.
         return 0
     finally:
         if hasattr(signal, "SIGALRM"):

@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
 """Tests for scripts/reconcile-marketplace-clone.sh.
 
-The script's whole value is what it REFUSES to do. It runs against a checkout
-the harness serves plugins from, and the working tree it inspects may contain
-somebody's unfinished work, so every "I do not recognise this" path must abort
-with the tree byte-identical to how it was found. These tests assert exactly
-that: after each abort, the files still hash the same and nothing was pulled.
-
-No network, no HOME writes: fixtures are throwaway repos in a tmpdir, cloned
-over local paths, with git hooks disabled so a host-level pre-commit hook
-cannot make the suite flaky.
+The script's value is what it refuses to do: every unrecognised state must
+abort with the tree byte-identical and nothing pulled. Fixtures are throwaway
+repos cloned over local paths, with git hooks disabled so a host pre-commit
+hook cannot make the suite flaky.
 """
 from __future__ import annotations
 
@@ -73,7 +68,6 @@ class ReconcileHarness(unittest.TestCase):
         self.git("clone", "-q", self.origin, self.author, cwd=self.tmp)
         self.seed_author()
 
-    # -- helpers ----------------------------------------------------------
     def write(self, path: str, text: str):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
@@ -91,7 +85,7 @@ class ReconcileHarness(unittest.TestCase):
             capture_output=True, text=True)
 
     def seed_author(self):
-        """Commit 1: the pre-merge upstream — no superpowers entry."""
+        """Commit 1: upstream without the superpowers entry."""
         self.write(os.path.join(self.author, ".claude-plugin", "marketplace.json"),
                    dumps(BASE_MANIFEST))
         self.write(os.path.join(self.author, "README.md"), "marketplace\n")
@@ -101,7 +95,7 @@ class ReconcileHarness(unittest.TestCase):
         self.seed_sha = self.git("rev-parse", "HEAD", cwd=self.author).stdout.strip()
 
     def advance_upstream(self):
-        """Commit 2: the merged PR — entry listed, source path gitignored."""
+        """Commit 2: the entry listed upstream, its source path gitignored."""
         merged = json.loads(json.dumps(BASE_MANIFEST))
         merged["plugins"].append(json.loads(json.dumps(OVERLAY_ENTRY)))
         self.write(os.path.join(self.author, ".claude-plugin", "marketplace.json"),
@@ -117,7 +111,6 @@ class ReconcileHarness(unittest.TestCase):
         """A clone parked one commit back, carrying the live overlay."""
         clone = os.path.join(self.tmp, name)
         self.git("clone", "-q", self.origin, clone, cwd=self.tmp)
-        # Park it one commit back, the way a clone that cannot pull goes stale.
         self.git("switch", "-q", "-C", "master", self.seed_sha, cwd=clone)
         self.git("branch", "-q", "--set-upstream-to=origin/master", "master",
                  cwd=clone)
@@ -153,7 +146,6 @@ class ReconcileHarness(unittest.TestCase):
 
 class TestHappyPath(ReconcileHarness):
     def test_plain_ff_only_refuses_before_reconciling(self):
-        """The problem being fixed, asserted rather than asserted-about."""
         self.advance_upstream()
         clone = self.make_clone()
         self.git("fetch", "-q", "origin", cwd=clone)
@@ -178,13 +170,11 @@ class TestHappyPath(ReconcileHarness):
         self.assertEqual(status, "",
                          msg=f"tree not clean after reconciling: {status!r}")
 
-        # The tracked manifest still registers the plugin, from upstream now.
         with open(self.manifest_path(clone), encoding="utf-8") as fh:
             names = [p["name"] for p in json.load(fh)["plugins"]]
         self.assertIn("superpowers", names)
         self.assertIn("recursive-self-improvement", names)
 
-        # And a bare `git pull --ff-only` now succeeds on its own.
         again = self.git("pull", "--ff-only", cwd=clone, check=False)
         self.assertEqual(again.returncode, 0, msg=again.stderr)
 
@@ -200,7 +190,7 @@ class TestHappyPath(ReconcileHarness):
 
 class TestAborts(ReconcileHarness):
     def test_aborts_when_upstream_lacks_the_entry(self):
-        clone = self.make_clone()          # upstream deliberately not advanced
+        clone = self.make_clone()          # upstream not advanced
         self.write(os.path.join(self.author, "NEW.md"), "unrelated\n")
         self.git("add", "-A", cwd=self.author)
         self.git("commit", "-qm", "unrelated upstream commit", cwd=self.author)

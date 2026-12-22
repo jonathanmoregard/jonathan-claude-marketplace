@@ -1,32 +1,18 @@
 #!/usr/bin/env bash
 #
-# reconcile-marketplace-clone.sh — retire a marketplace clone's local
-# marketplace.json overlay once the same entry exists upstream, then
-# fast-forward.
+# Retires a marketplace clone's local marketplace.json overlay once the same
+# entry exists upstream, then fast-forwards.
 #
-# Background. A checkout that serves plugins to the running Claude Code harness
-# can carry a local wiring overlay: a `plugins/<name>` symlink into a working
-# copy plus the matching `marketplace.json` entry registering it. The symlink is
-# untracked and harmless; the manifest edit is a modification to a TRACKED file,
-# and it is what makes `git pull --ff-only` refuse. The clone then rots and the
-# harness serves stale content for every plugin in it.
+# The overlay (a `plugins/<name>` symlink plus its marketplace.json entry) edits
+# a tracked file, so `git pull --ff-only` refuses and the clone goes stale. The
+# script never stashes and never discards a change it cannot account for: on
+# anything beyond the known overlay it aborts, prints the diff, changes nothing.
 #
-# The fix is to carry the entry upstream and ignore the source path, so tracked
-# content matches origin exactly. This script performs the one-time local
-# reconciliation that lands after that change merges.
+# Usage: scripts/reconcile-marketplace-clone.sh [clone-path]
+#        MARKETPLACE_CLONE=/path/to/clone scripts/reconcile-marketplace-clone.sh
 #
-# It never runs `git stash` and never discards a local modification it cannot
-# account for. If the working tree carries anything beyond the known overlay it
-# aborts and prints the diff, leaving every byte where it was.
-#
-# Usage:
-#   scripts/reconcile-marketplace-clone.sh [clone-path]
-#   MARKETPLACE_CLONE=/path/to/clone scripts/reconcile-marketplace-clone.sh
-#
-# Idempotent: re-running after a successful reconcile fetches, finds nothing to
-# do, and exits 0.
-#
-# Exit codes: 0 reconciled or already reconciled; 1 aborted, nothing changed.
+# Idempotent. Exit codes: 0 reconciled or already reconciled; 1 aborted; a failed
+# git fetch or pull exits with git's own code.
 
 set -euo pipefail
 
@@ -44,7 +30,6 @@ say()  { printf '%s\n' "$*"; }
 info() { printf '  %s\n' "$*"; }
 die()  { printf '\nABORT: %s\n' "$*" >&2; exit 1; }
 
-# --- 0. the clone is a git checkout with a remote --------------------------
 [[ -d $CLONE ]] || die "no such directory: $CLONE"
 git -C "$CLONE" rev-parse --git-dir >/dev/null 2>&1 \
   || die "not a git checkout: $CLONE"
@@ -60,9 +45,8 @@ UPSTREAM="$(git -C "$CLONE" rev-parse --abbrev-ref --symbolic-full-name \
 say "clone      : $CLONE"
 say "branch     : $BRANCH -> $UPSTREAM"
 
-# --- 1. record the pre-state we must preserve ------------------------------
-# The symlink is the live-dev wiring. Capture its target now so we can prove
-# it survived, and refuse to proceed if it is already broken.
+# The symlink is the live-dev wiring: record its target to prove it survives,
+# and refuse to go on if it is already broken.
 LINK_BEFORE=""
 if [[ -L $CLONE/$OVERLAY_PATH_REL ]]; then
   LINK_BEFORE="$(readlink "$CLONE/$OVERLAY_PATH_REL")"
@@ -79,7 +63,6 @@ fi
 PLUGINS_BEFORE="$(python3 "$ENTRIES" \
                    --file "$CLONE/$MANIFEST_REL" 2>/dev/null || true)"
 
-# --- 2. fetch, and require the entry to exist upstream ---------------------
 say ""
 say "fetching $UPSTREAM ..."
 git -C "$CLONE" fetch --quiet origin
@@ -97,9 +80,8 @@ if ! printf '%s' "$UPSTREAM_MANIFEST" \
 fi
 info "$UPSTREAM carries the '$OVERLAY_PLUGIN' entry"
 
-# --- 3. account for every local modification -------------------------------
-# Tracked modifications: exactly one file may differ, and only in the one way
-# we understand. Anything else is somebody's unfinished work.
+# Exactly one tracked file may differ, and only in the known way; anything else
+# is someone's unfinished work.
 DIRTY="$(git -C "$CLONE" status --porcelain=v1 --untracked-files=no)"
 CHANGED_FILES="$(printf '%s\n' "$DIRTY" | sed -n 's/^.\{3\}//p' | sed '/^$/d')"
 
@@ -141,9 +123,8 @@ else
   info "no local $MANIFEST_REL edit (already reconciled)"
 fi
 
-# --- 4. pre-flight the fast-forward ----------------------------------------
 # An untracked file at a path the incoming commits add would make `pull` fail
-# AFTER we restored the manifest. Catch it while the tree is still untouched.
+# after the manifest is restored. Catch it while the tree is untouched.
 INCOMING="$(git -C "$CLONE" diff --name-only HEAD.."$UPSTREAM" || true)"
 if [[ -n $INCOMING ]]; then
   COLLIDE=""
@@ -162,7 +143,6 @@ if [[ -n $INCOMING ]]; then
   fi
 fi
 
-# --- 5. restore, then fast-forward -----------------------------------------
 if (( NEEDS_RESTORE )); then
   say ""
   say "restoring $MANIFEST_REL to the tracked version ..."
@@ -178,7 +158,6 @@ else
   git -C "$CLONE" pull --ff-only
 fi
 
-# --- 6. prove the result ----------------------------------------------------
 say ""
 say "verifying:"
 
