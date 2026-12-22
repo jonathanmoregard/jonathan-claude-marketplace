@@ -3,8 +3,9 @@
 
 Proposers judge their own work badly, so a separate headless `claude` with
 read-only tools scores each batch and returns grep-cited verdicts as strict
-JSON. This script does every write, and only annotates: a `gate:` block in the
-frontmatter and a gate-log line. It never rejects, deletes or changes `status:`.
+JSON. This script, stdlib only because install.sh copies it alone, does every
+write and only annotates: a `gate:` block in the frontmatter and a gate-log
+line. It never rejects, deletes or changes `status:`.
 
 Config: <spine>/gate-config.json, or PROPOSAL_GATE_CONFIG / --config; see DEFAULTS.
 
@@ -66,8 +67,8 @@ DEFAULTS = {
         "merged_limit": 30,
         "timeout_seconds": 30,
     },
-    # Read by the review-improvements skill, not by this script: after a
-    # decision on a proposal in <subdir>, run `<callback> <path> <decision>`.
+    # subdir -> callback. --run-callback vets it, then runs
+    # `<callback> <path> <decision>` after a decision on a proposal in <subdir>.
     "on_decision": {},
     "gate_log": "~/.claude/proposals/gate-log.jsonl",
 }
@@ -124,8 +125,8 @@ def read_text_strict(path):
 
 
 def split_lines_keepends(text):
-    """Split on \\n only, keeping each terminator. str.splitlines also splits on
-    \\r, \\x0b, \\u2028 and others, so it would not round-trip a CRLF file."""
+    """Split on \\n only, keeping each terminator. str.splitlines also breaks
+    at a lone \\r, \\x0b, \\u2028 and others."""
     parts = text.split("\n")
     lines = [p + "\n" for p in parts[:-1]]
     if parts[-1]:

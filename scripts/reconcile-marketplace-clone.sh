@@ -11,7 +11,7 @@
 # Usage: scripts/reconcile-marketplace-clone.sh [clone-path]
 #        MARKETPLACE_CLONE=/path/to/clone scripts/reconcile-marketplace-clone.sh
 #
-# Idempotent. Exit codes: 0 reconciled or already reconciled; 1 aborted, nothing changed.
+# Idempotent. Exit codes: 0 reconciled or already reconciled; 1 aborted.
 
 set -euo pipefail
 

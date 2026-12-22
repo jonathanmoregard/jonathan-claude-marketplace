@@ -124,7 +124,6 @@ class TestRedaction(unittest.TestCase):
         self.assertIn("<REDACTED:kv-secret>", excerpt)
 
     def test_redaction_before_truncation(self):
-        # Token straddles the 200-char boundary.
         token = "ghp_" + "b" * 36
         raw = "stop doing that " + "x" * 190 + token
         excerpt = MOD.make_excerpt(raw)

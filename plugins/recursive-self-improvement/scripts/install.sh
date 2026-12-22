@@ -32,8 +32,8 @@ mkdir -p "$TARGET/recursive-self-improvement/research"
 mkdir -p "$TARGET/recursive-self-improvement/config"
 mkdir -p "$TARGET/logs"
 
-# Aggregation folder read by the SessionStart hook and /review-improvements;
-# every subdir is a category. Config keys: DEFAULTS in hooks/proposal_counts.py.
+# The gate's spine_root; every subdir is a category. The SessionStart hook reads
+# it only when its configured folder (DEFAULTS in hooks/proposal_counts.py) is missing.
 mkdir -p "$TARGET/proposals"
 # rsi/ links to the legacy dir, which the daily prompt writes to. A real rsi/
 # directory is never replaced.
@@ -56,7 +56,7 @@ for entry in "observations/" "research/"; do
 done
 
 # Keep gate state out of the pushed proposals tree: gate-log.jsonl is per-host,
-# .gate.lock a retired lock path. push-proposals.sh also excludes both.
+# .gate.lock a retired lock path. push-proposals.sh does not exclude them.
 SPINE_GITIGNORE="$TARGET/proposals/.gitignore"
 for entry in "gate-log.jsonl" ".gate.lock"; do
   if [[ ! -f "$SPINE_GITIGNORE" ]] || ! grep -qxF "$entry" "$SPINE_GITIGNORE" 2>/dev/null; then
