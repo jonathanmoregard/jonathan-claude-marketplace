@@ -1,43 +1,15 @@
 #!/usr/bin/env python3
-"""Shared pending-proposal counter. One counter, two surfaces.
+"""Pending-proposal counter shared by the SessionStart banner and the
+UserPromptSubmit nudge, so both always show the same number.
 
-Both the SessionStart banner (``pending-proposals.py``) and the
-UserPromptSubmit nudge (``pending-proposals-nudge.py``) import this module, so
-the number a session sees at startup and the number it sees mid-session can
-never disagree.
+Every subdir of the proposals folder is a category, discovered automatically. A
+file is pending when its frontmatter `status:` is in `pending_statuses` or it
+has no status; any other status drains it until an optional `revisit:` date.
 
-Layout (all configurable via ~/.claude/recursive-self-improvement/config/config.json
-under the `proposals` key):
-
-    <proposals_folder>/            (default ~/.local/state/claude-proposals)
-    ├── <rsi_subdir>/              (default "rsi")
-    ├── router/                    any subdir
-    ├── clv2/
-    ├── from-research/
-    ├── <any_new_subdir>/                                auto-discovered
-    └── README.md                                        excluded by filename pattern
-
-Every category counts the same way: a file is pending when its frontmatter
-`status:` is in `pending_statuses`, or it has no frontmatter/status at all. Any
-other status (deferred, implemented, rejected, ...) drains it in place, until an
-optional `revisit: YYYY-MM-DD` date arrives.
-
-Adding a new proposal source = drop a subdir at the folder root; it shows up in the
-next nudge automatically. No plugin edit needed.
-
-Path resolution is config-first and never walks a symlink to find the sink: a
-reader that depends on a symlink existing is a reader that breaks silently when
-it does not. `~/.claude/proposals` and `~/.claude/recursive-self-improvement/proposals`
-survive only as READ-ONLY fallbacks for the window before the cutover lands:
-
-- If the resolved folder is not a directory but `~/.claude/proposals` is, the
-  legacy folder is counted instead.
-- If the rsi subdir is absent from the resolved folder but the legacy dir
-  `~/.claude/recursive-self-improvement/proposals` exists, that dir is counted
-  as the rsi bucket.
-
-Every path here is expanded lazily, at call time, so HOME can be redirected
-(tests do exactly that).
+Paths come from config; no symlink is followed to find the folder. The legacy
+~/.claude/proposals folder and ~/.claude/recursive-self-improvement/proposals
+rsi dir are counted only when the configured ones are missing. Paths are
+expanded at call time, so HOME can be redirected.
 """
 import fnmatch
 import json
@@ -51,15 +23,14 @@ OBSERVATIONS_STATUS_FILE_TMPL = (
     "~/.claude/recursive-self-improvement/observations/status.jsonl"
 )
 
-# Defaults used when config.json lacks a `proposals` section (backward-compat path).
 DEFAULTS = {
     "folder": "~/.local/state/claude-proposals",
     "rsi_subdir": "rsi",
     "pending_statuses": ["pending", "open"],
     "excluded_files": ["README*", ".*"],
     "excluded_subdirs": [".*", "archived"],
-    # User-visible SessionStart notice: shown when the oldest pending item is
-    # older than notice_age_days OR more than notice_pending items are pending.
+    # SessionStart user notice: shown when the oldest pending item is older than
+    # notice_age_days or more than notice_pending items are pending.
     "notice_age_days": 7,
     "notice_pending": 20,
 }
@@ -86,11 +57,7 @@ def is_configured():
 
 
 def load_proposals_config():
-    """Return the effective proposals config, merging user overrides over DEFAULTS.
-
-    Any missing key falls back to the default so a partial `proposals: {}` block in
-    config.json still works.
-    """
+    """Config.json's `proposals` merged over DEFAULTS; missing or null keys keep the default."""
     cfg = dict(DEFAULTS)
     try:
         with open(config_file()) as f:
@@ -114,10 +81,9 @@ def resolve_folder(cfg=None):
 
 
 def _iter_md_files(dir_path, excluded_files):
-    """Yield non-hidden .md file paths at the top of `dir_path`, honoring exclude globs.
+    """Yield .md file paths at the top of `dir_path`, minus `excluded_files` globs.
 
-    Missing dir / permission error → yields nothing (fail-soft; these hooks must
-    never break a session).
+    A missing or unreadable dir yields nothing.
     """
     try:
         entries = os.listdir(dir_path)
@@ -139,10 +105,10 @@ _STATUS_LINE_RE = re.compile(r"^status:\s*", re.MULTILINE)
 
 
 def read_frontmatter(fpath, limit=2048):
-    """Frontmatter text of a proposal, or None when it has none (or it is
-    unterminated within `limit` chars). Tolerates a UTF-8 BOM and undecodable
-    bytes, and only a whole `---` line closes the block — a `---` inside a value
-    (e.g. a diff header quoted in gate evidence) does not. Raises OSError.
+    """Frontmatter text, or None when absent or unterminated within `limit`
+    chars. Tolerates a UTF-8 BOM and undecodable bytes. Only a whole `---` line
+    closes the block, so a `---` inside a value (a quoted diff header) does not.
+    Raises OSError.
     """
     with open(fpath, encoding="utf-8", errors="replace") as f:
         content = f.read(limit)
@@ -190,15 +156,11 @@ def _revisit_due(frontmatter, today):
 
 
 def pending_status_aware(dir_path, pending_statuses, excluded_files, today=None):
-    """Pending files in one category. Same rule for every category:
+    """Pending files in one category.
 
-    - frontmatter `status:` in pending_statuses → pending;
-    - any other status (deferred, implemented, rejected, obsolete, ...) → not
-      pending, unless a `revisit:` date has arrived;
-    - no frontmatter, unterminated frontmatter, or no `status:` line → pending
-      (permissive: better to over-count and let the reviewer archive than to
-      silently drop work). For categories whose producers write no frontmatter (router, manual, ...)
-      this is the old "any file counts" default.
+    Pending: `status:` in pending_statuses, or no frontmatter, unterminated
+    frontmatter or no `status:` line (over-counting beats silently dropping
+    work). Any other status is not pending until its `revisit:` date arrives.
     """
     from datetime import datetime, timezone
 
@@ -232,10 +194,9 @@ def count_status_aware(dir_path, pending_statuses, excluded_files):
 
 
 def discover_subdirs(folder, excluded_subdirs):
-    """Return sorted list of subdir names under `folder`, honoring exclude globs.
+    """Sorted subdir names under `folder`, minus exclude globs.
 
-    `os.path.isdir` follows symlinks, so a real subdir (the sink layout) and a
-    symlinked category dir (the pre-cutover layout) both qualify.
+    `os.path.isdir` follows symlinks, so a symlinked category dir counts too.
     """
     try:
         entries = os.listdir(folder)
@@ -321,7 +282,6 @@ def oldest_pending_age_days(pending, today):
 
 
 def total_pending(counts=None):
-    """Total pending across every category. The number the nudge debounces on."""
     if counts is None:
         counts = count_all_subdirs()
     return sum(n for _, n in counts)

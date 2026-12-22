@@ -6,26 +6,18 @@ Usage:
     python3 scan_content.py --file /path/to/file.md
     python3 scan_content.py --text "inline text to scan"
 
-Backends, first available wins:
-    1. `prompt-injection-scan` on PATH: an offline ONNX classifier (ProtectAI
-       deberta-v3-base-prompt-injection-v2),
-       packaged declaratively in nixos-config (overlays/prompt-injection-scan.nix).
-    2. LLM Guard's PromptInjection scanner, if `llm_guard` is importable.
+Backends, first available wins: `prompt-injection-scan` on PATH (an offline
+ONNX classifier, packaged in nixos-config), then LLM Guard's PromptInjection
+scanner if `llm_guard` is importable.
 
-With --json, stdout carries one JSON object instead of the echoed text:
-the classifier's per-document verdict ({"verdict", "documents", "scores",
-"flagged": [indices of `---`-separated documents]}), or {"verdict":
-"unscanned"} on exit 2. llm-guard scores the text as a whole, so its JSON
-has no "flagged" list. Exit codes do not change.
+--json prints one JSON object instead of the echoed text: the classifier's
+per-document verdict ({"verdict", "documents", "scores", "flagged": [indices of
+`---`-separated documents]}; llm-guard has no "flagged"), or {"verdict":
+"unscanned"} on exit 2.
 
-Exit codes:
-    0 = clean (no injection detected)
-    1 = injection detected (warning on stderr, text on stdout)
-    2 = NOT scanned: no backend, or the backend failed. Callers must treat
-        the text as unscanned, never as clean.
-
-Exit 1 is also what a crashing interpreter or a native library giving up
-returns, so a backend's exit 1 counts as a verdict only together with its
+Exit codes: 0 clean, 1 injection detected (warning on stderr, text on stdout),
+2 not scanned (no backend, or it failed): callers must never read 2 as clean.
+A crashing interpreter also exits 1, so a backend's exit 1 counts only with its
 VERDICT line on stderr, and any unexpected error here exits 2.
 """
 import argparse

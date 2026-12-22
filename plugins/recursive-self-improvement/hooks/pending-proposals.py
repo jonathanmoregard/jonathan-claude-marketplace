@@ -1,19 +1,11 @@
 #!/usr/bin/env python3
-"""SessionStart: pending improvement proposals across all category subdirs.
+"""SessionStart hook: report pending improvement proposals.
 
-Two surfaces from one count (`proposal_counts.py`, shared with the
-UserPromptSubmit nudge `pending-proposals-nudge.py`):
-
-- `hookSpecificOutput.additionalContext` — the model-facing banner, every
-  session start while anything is pending.
-- `systemMessage` — a USER-visible notice, only when the backlog is stale
-  (oldest pending item older than `proposals.notice_age_days`, default 7) or
-  large (more than `proposals.notice_pending`, default 20). At most once per
-  UTC day, interactive sessions only (headless `claude -p` runs neither see it
-  nor spend the daily slot). State: ~/.local/state/claude/proposals-user-notice.json.
-
-Fail-quiet: any error in the notice path drops the notice, never the banner,
-and the hook always exits 0.
+One count (proposal_counts.py) feeds two outputs: additionalContext, the
+model-facing banner, whenever anything is pending; and systemMessage, a notice
+to the user when the backlog is stale or large, at most once per UTC day and
+only in interactive sessions. A failing notice drops only the notice; the hook
+always exits 0.
 """
 import json
 import os
@@ -23,8 +15,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import proposal_counts  # noqa: E402
 
-# Re-exported so the module keeps working as the single documented reference for
-# the counting defaults.
 DEFAULTS = proposal_counts.DEFAULTS
 count_all_subdirs = proposal_counts.count_all_subdirs
 count_selected_observations = proposal_counts.count_selected_observations

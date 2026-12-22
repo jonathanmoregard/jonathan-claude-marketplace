@@ -1,18 +1,7 @@
 #!/usr/bin/env python3
-"""Tests for the shared proposal counter and the UserPromptSubmit pending-count nudge.
-
-Two layers, same discipline as test_corrections_capture.py:
-
-- Unit tests import ``hooks/proposal_counts.py`` directly and drive it with a
-  throwaway HOME, so path resolution (config override → sink default → legacy
-  fallback) is exercised without touching the real machine.
-- End-to-end tests run ``hooks/pending-proposals-nudge.py`` and
-  ``hooks/pending-proposals.py`` as subprocesses with HOME pointed at a
-  tmpdir, exactly as Claude Code invokes them, and assert on stdout, the
-  marker file, and the exit code.
-
-No network, no real ~/.claude, no real ~/.local/state.
-"""
+"""Tests for proposal_counts.py, the UserPromptSubmit nudge and the SessionStart
+banner against a throwaway HOME. The hooks run as subprocesses, as Claude Code
+invokes them."""
 import importlib.util
 import json
 import os
@@ -52,8 +41,6 @@ def _today_utc():
 
 
 class HomeHarness(unittest.TestCase):
-    """Throwaway HOME with the pieces each test opts into."""
-
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="proposal-counts-test-")
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -68,8 +55,6 @@ class HomeHarness(unittest.TestCase):
             os.environ.pop("HOME", None)
         else:
             os.environ["HOME"] = self._prev_home
-
-    # -- fixture builders ---------------------------------------------------
 
     def path(self, rel):
         return os.path.join(self.home, rel)
@@ -139,11 +124,6 @@ class HomeHarness(unittest.TestCase):
         )
 
 
-# ---------------------------------------------------------------------------
-# Unit: path resolution and counting
-# ---------------------------------------------------------------------------
-
-
 class TestPathResolution(HomeHarness):
     def test_default_folder_is_the_state_sink_not_dot_claude(self):
         self.assertEqual(
@@ -165,7 +145,7 @@ class TestPathResolution(HomeHarness):
         self.assertEqual(counts["router"], 1)
 
     def test_real_rsi_subdir_is_status_aware(self):
-        """The sink holds a REAL rsi/ dir, not a symlink. Status still filters."""
+        """The sink's rsi/ is a real dir, not a symlink; status still filters."""
         self.write_config({})
         sink = self.seed_sink(rsi_pending=2, rsi_done=5)
         self.assertFalse(os.path.islink(os.path.join(sink, "rsi")))
@@ -180,7 +160,6 @@ class TestPathResolution(HomeHarness):
         self.assertEqual(dict(COUNTS.count_all_subdirs())["rsi"], 1)
 
     def test_legacy_proposals_folder_is_the_fallback_when_sink_is_absent(self):
-        """Cutover window: sink not built yet, ~/.claude/proposals still real."""
         self.write_config({})
         legacy_folder = self.path(LEGACY_FOLDER_REL)
         self.make_proposal(os.path.join(legacy_folder, "router"), "r.md")
@@ -199,8 +178,8 @@ class TestPathResolution(HomeHarness):
 
 
 class TestNonPendingStatusInEveryCategory(HomeHarness):
-    """A resolved status in frontmatter drains an item in ANY category; files
-    without a status keep their category default (pending)."""
+    """A non-pending status drains an item in any category; files without a
+    status stay pending."""
 
     def setUp(self):
         super().setUp()
@@ -266,9 +245,8 @@ class TestMalformedFrontmatter(HomeHarness):
         self.assertEqual(self.rsi_count({"latin1.md": body}), 1)
 
     def test_gate_block_prepended_ahead_of_a_fenced_frontmatter(self):
-        """Real shape (2026-09-13 proposals): the intake gate prepended its own
-        frontmatter to a file that began with a code fence, so the real status
-        sits in a second block."""
+        """The intake gate prepended its own frontmatter to a file that began
+        with a code fence, so the real status sits in a second block."""
         split = ('---\ngate:\n  verdict: sharp\n  evidence: "x"\n---\n```\n'
                  "---\nstatus: {}\ncategory: productivity\n---\n\nbody\n```\n")
         self.assertEqual(self.rsi_count({
@@ -278,11 +256,6 @@ class TestMalformedFrontmatter(HomeHarness):
 
     def test_missing_status_stays_permissively_pending(self):
         self.assertEqual(self.rsi_count({"x.md": "---\ncategory: x\n---\n"}), 1)
-
-
-# ---------------------------------------------------------------------------
-# End-to-end: the UserPromptSubmit nudge
-# ---------------------------------------------------------------------------
 
 
 class TestNudgeHook(HomeHarness):
@@ -375,11 +348,6 @@ class TestNudgeHook(HomeHarness):
         self.assertIn("/review-improvements", msg)
 
 
-# ---------------------------------------------------------------------------
-# End-to-end: the SessionStart banner still works against the sink layout
-# ---------------------------------------------------------------------------
-
-
 class TestSessionStartBanner(HomeHarness):
     def test_banner_counts_the_sink(self):
         self.write_config({})
@@ -408,11 +376,6 @@ class TestSessionStartBanner(HomeHarness):
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
 
-
-
-# ---------------------------------------------------------------------------
-# End-to-end: the user-visible stale/large backlog notice (SessionStart)
-# ---------------------------------------------------------------------------
 
 SESSION_START_STDIN = json.dumps({
     "session_id": "t", "hook_event_name": "SessionStart", "source": "startup",
@@ -456,7 +419,6 @@ class TestUserVisibleNotice(HomeHarness):
         self.seed_rsi([1, 2])
         out = self.start()
         self.assertNotIn("systemMessage", out)
-        # model-facing banner is unchanged
         self.assertIn("rsi 2", out["hookSpecificOutput"]["additionalContext"])
 
     def test_drained_folder_is_silent(self):

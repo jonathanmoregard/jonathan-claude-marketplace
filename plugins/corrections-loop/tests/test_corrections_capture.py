@@ -1,11 +1,3 @@
-"""Tests for the corrections-capture UserPromptSubmit hook.
-
-Two layers:
-- Unit tests import the hook module directly (classify / make_excerpt).
-- End-to-end tests run the hook as a subprocess with HOME pointed at a
-  tmpdir, exactly as Claude Code would invoke it, and assert on the JSONL
-  file, permissions, exit code, and (empty) stdout.
-"""
 import importlib.util
 import json
 import os
@@ -29,12 +21,8 @@ def _load_module():
 MOD = _load_module()
 
 
-# ---------------------------------------------------------------------------
-# Unit: classification table
-# ---------------------------------------------------------------------------
-
 class TestClassify(unittest.TestCase):
-    # (prompt, expected_pattern_id, expected_bucket) — one example per pattern.
+    # (prompt, pattern_id, bucket), one per pattern.
     EXAMPLES = [
         ("I told you never to force push", "told_you_never", "rule"),
         ("you're not supposed to touch settings.json", "not_supposed_to", "rule"),
@@ -86,8 +74,6 @@ class TestClassify(unittest.TestCase):
                 self.assertIsNone(MOD.classify(prompt))
 
     def test_precedence_specific_rule_beats_generic_told(self):
-        # "I told you never ..." contains "I told you" — the more specific
-        # rule-bucket pattern must win (table order is the contract).
         got = MOD.classify("I told you never to edit files in ~/.claude/hooks")
         self.assertEqual(got, ("told_you_never", "rule"))
 
@@ -99,14 +85,9 @@ class TestClassify(unittest.TestCase):
         )
 
 
-# ---------------------------------------------------------------------------
-# Unit: excerpt hygiene
-# ---------------------------------------------------------------------------
-
 class TestExcerpt(unittest.TestCase):
     def test_truncates_to_200_chars(self):
-        # Filler uses short space-separated words so the high-entropy
-        # redaction fallback (40+ char unbroken runs) leaves it alone.
+        # Short words, so the high-entropy redaction (40+ char runs) leaves it alone.
         long = "stop doing that " + "xx " * 200
         excerpt = MOD.make_excerpt(long)
         self.assertEqual(len(excerpt), 200)
@@ -121,13 +102,10 @@ class TestExcerpt(unittest.TestCase):
         for ch in excerpt:
             self.assertGreaterEqual(ord(ch), 32, f"control char survived: {ord(ch)}")
             self.assertNotEqual(ord(ch), 127)
-        # newline/tab/cr become spaces (readability); other control chars vanish
+        # Whitespace controls become spaces, the rest vanish.
         self.assertEqual(excerpt, "fixthisnow please tab [31mred")
 
     def test_strip_happens_before_truncation(self):
-        # 200 chars of payload preceded by control chars: after stripping,
-        # the full payload must fit — stripping first means control chars
-        # don't eat the budget.
         payload_text = ("y" * 30 + " ") * 7  # 217 chars, runs < 40 → no redaction
         raw = "\x00" * 50 + payload_text
         self.assertEqual(MOD.make_excerpt(raw), payload_text[:200])
@@ -146,8 +124,7 @@ class TestRedaction(unittest.TestCase):
         self.assertIn("<REDACTED:kv-secret>", excerpt)
 
     def test_redaction_before_truncation(self):
-        # Token straddles the 200-char boundary: redact-then-truncate must
-        # not leak the token head.
+        # Token straddles the 200-char boundary.
         token = "ghp_" + "b" * 36
         raw = "stop doing that " + "x" * 190 + token
         excerpt = MOD.make_excerpt(raw)
@@ -167,10 +144,6 @@ class TestRedaction(unittest.TestCase):
         raw = "wrong branch — use feat/proposal-intake-gate instead"
         self.assertEqual(MOD.make_excerpt(raw), raw)
 
-
-# ---------------------------------------------------------------------------
-# End-to-end: subprocess, HOME sandbox
-# ---------------------------------------------------------------------------
 
 def run_hook(stdin_bytes, home):
     env = {"HOME": str(home), "PATH": os.environ.get("PATH", "")}
@@ -242,8 +215,6 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(dir_mode, 0o700)
 
     def test_idempotent_dir_creation_and_append(self):
-        # Dir pre-exists (created by first run) — second run must append,
-        # not fail or truncate.
         p1 = run_hook(payload("undo that edit"), self.home)
         p2 = run_hook(payload("no, not that one"), self.home)
         self.assertEqual((p1.returncode, p2.returncode), (0, 0))

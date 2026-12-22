@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
-"""Tests for scripts/push-proposals.sh (R3) and scripts/install.sh (R8).
-
-Same discipline as test_intake_gate.py: throwaway HOME, no real crontab (a
-stub on PATH captures what would have been installed), no network. git is
-real but confined to the fixture repo via the overridden HOME.
-"""
+"""Tests for scripts/push-proposals.sh and scripts/install.sh under a throwaway
+HOME: a crontab stub on PATH captures what would be installed, and git is real
+but confined to the fixture repo."""
 import os
 import stat
 import subprocess
@@ -67,8 +64,8 @@ class ShellHarness(unittest.TestCase):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write("seed\n")
-        # Production layout: proposals/rsi is a symlink to the legacy dir
-        # (install.sh: ln -sfn). push-proposals.sh asserts this before gating.
+        # proposals/rsi links to the legacy dir, as install.sh makes it;
+        # push-proposals.sh checks this before gating.
         os.symlink(os.path.join(self.claude, "recursive-self-improvement", "proposals"),
                    os.path.join(self.claude, "proposals", "rsi"))
         self.git("add", "-A")
@@ -82,8 +79,6 @@ class ShellHarness(unittest.TestCase):
 
 
 class TestPushProposalsGateEnforcement(ShellHarness):
-    """R3: a missing gate script is a hard stop, not a warn-and-continue."""
-
     def test_missing_gate_script_aborts_before_git(self):
         self.init_claude_repo()
         proc = self.run_script(PUSH)
@@ -112,14 +107,10 @@ class TestPushProposalsGateEnforcement(ShellHarness):
         self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
         self.assertIn("partial batch", proc.stderr)
         self.assertIn("do not bypass", proc.stderr)
-        # Round-6 item 2: exit 4 also covers push-blocking nonconforming
-        # names — the message must mention that cause and the remedy.
         self.assertIn("nonconforming", proc.stderr)
         self.assertIn("archived/", proc.stderr)
 
     def test_gate_log_and_old_lock_never_committed(self):
-        # F7: gate-log.jsonl is per-host forensics and .gate.lock is the
-        # retired lock location — neither belongs in the pushed history.
         self.init_claude_repo()
         bare = os.path.join(self.tmp, "remote.git")
         subprocess.run(["git", "init", "-q", "--bare", bare], check=True,
@@ -156,10 +147,6 @@ class TestPushProposalsGateEnforcement(ShellHarness):
 
 
 class TestPushGitCheckoutGuard(ShellHarness):
-    """R9 item 6: git add/commit/push assume ~/.claude is a git checkout —
-    when it is not, fail with one clear message before staging instead of
-    whatever confusing error git add would emit."""
-
     def test_non_git_claude_dir_aborts_before_staging(self):
         # Plain dir, NO git init. Symlink guard and gate must both pass so
         # the failure observed is the checkout guard itself.
@@ -181,13 +168,6 @@ class TestPushGitCheckoutGuard(ShellHarness):
 
 
 class TestPushSymlinkGuard(ShellHarness):
-    """Round-7 item 1: the gate's conformance scan reaches the legacy rsi
-    content ONLY through the proposals/rsi symlink, while push-proposals.sh
-    stages recursive-self-improvement/proposals/ directly. Install drift
-    (symlink missing, replaced by a real dir, or retargeted) means the push
-    would ship legacy content the gate never scanned — the push must abort
-    BEFORE the gate runs, with the install.sh remedy."""
-
     def _install_marker_gate(self):
         """A gate stub that records having run — proves guard-before-gate."""
         gate = os.path.join(self.claude, "scripts", "proposal-intake-gate.py")
@@ -245,9 +225,6 @@ class TestPushSymlinkGuard(ShellHarness):
 
 
 class TestInstallScript(ShellHarness):
-    """R8: validate cron numbers before composing cron lines; stage and
-    commit only the installed paths — never sweep unrelated staged work."""
-
     def test_rejects_non_integer_hour_before_any_side_effect(self):
         proc = self.run_script(INSTALL, PLUGIN_ROOT, "7; echo pwned", "0")
         self.assertNotEqual(proc.returncode, 0)
@@ -282,14 +259,11 @@ class TestInstallScript(ShellHarness):
         still_staged = self.git("diff", "--cached", "--name-only")
         self.assertIn("unrelated.txt", still_staged,
                       msg="unrelated work must still be staged afterwards")
-        # Cron lines were composed with validated integers.
         with open(os.path.join(self.tmp, "cron-state"), encoding="utf-8") as fh:
             cron = fh.read()
         self.assertIn("0 17 * * *", cron)
 
     def test_spine_gitignore_written_and_idempotent(self):
-        # F7: install.sh manages proposals/.gitignore so the gate log and the
-        # retired lock name stay out of the pushed proposals subtree.
         self.init_claude_repo()
         proc = self.run_script(INSTALL, PLUGIN_ROOT, "17", "0")
         self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)

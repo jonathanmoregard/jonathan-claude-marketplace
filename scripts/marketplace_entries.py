@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Manifest inspection helpers for reconcile-marketplace-clone.sh.
+"""Manifest helpers for reconcile-marketplace-clone.sh.
 
-Kept separate from the shell so the comparisons are structural (parsed JSON,
-order-insensitive within an entry) rather than textual. A textual check would
-call a reflowed but semantically identical manifest a "foreign local change"
-and abort for no reason -- and, worse, could call a genuinely different entry
-"the same" because the diff hunk happened to look familiar.
+Comparisons run on parsed JSON, order-insensitive within an entry: a textual
+check would flag a reflowed manifest as a foreign change, or pass a different
+entry whose diff happened to look familiar.
 
 Modes:
   --file P                       print "name<TAB>source" for each plugin in P
